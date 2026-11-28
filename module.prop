@@ -1,6 +1,6 @@
 id=dsrrumble
 name=DSR controller rumble
-version=0.5
-versionCode=5
+version=0.6
+versionCode=6
 author=you
-description=Forwards Dark Souls Remastered (dsr-native) vibration to the connected gamepad, with a WebUI for strength and deadzone.
+description=Dark Souls Remastered (dsr-native): controller rumble forwarding plus stick deadzones, with a WebUI.

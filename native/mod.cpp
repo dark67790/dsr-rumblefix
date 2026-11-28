@@ -14,13 +14,16 @@
 
 #define LOGI(...) __android_log_print(ANDROID_LOG_INFO, "rumblefix", __VA_ARGS__)
 
-enum { S_HANDLES, S_INIT, S_INFO, S_SEND, S_ACTUAL, S_COUNT };
+enum { S_HANDLES, S_INIT, S_INFO, S_SEND, S_ACTUAL, S_NP_FK, S_NP_HH, S_NP_JD, S_COUNT };
 static const char* const kSym[S_COUNT] = {
     "_ZN2nn3hid25GetVibrationDeviceHandlesEPNS0_21VibrationDeviceHandleEiRKjNS_4util10BitFlagSetILi32ENS0_12NpadStyleTagEEE",
     "_ZN2nn3hid25InitializeVibrationDeviceERKNS0_21VibrationDeviceHandleE",
     "_ZN2nn3hid22GetVibrationDeviceInfoEPNS0_19VibrationDeviceInfoERKNS0_21VibrationDeviceHandleE",
     "_ZN2nn3hid18SendVibrationValueERKNS0_21VibrationDeviceHandleERKNS0_14VibrationValueE",
     "_ZN2nn3hid23GetActualVibrationValueEPNS0_14VibrationValueERKNS0_21VibrationDeviceHandleE",
+    "_ZN2nn3hid12GetNpadStateEPNS0_16NpadFullKeyStateERKj",
+    "_ZN2nn3hid12GetNpadStateEPNS0_17NpadHandheldStateERKj",
+    "_ZN2nn3hid12GetNpadStateEPNS0_16NpadJoyDualStateERKj",
 };
 static void* g_orig[S_COUNT];
 static void* g_mine[S_COUNT];
@@ -90,16 +93,23 @@ static void init_mine() {
 
 // ---------------------------------------------------------------- worker: native -> Java
 #include <math.h>
+#include <stdlib.h>
+#include "np_layout.h"
 // Live tuning: /data/data/<pkg>/files/rumblefix.conf (written by the module's WebUI), re-read every second.
-// Keys: enabled=0/1  strength=0..200 (%)  deadzone=0..50 (%)  swap=0/1  test=<number, a change fires a test buzz>
-struct Cfg { int enabled; float strength, deadzone; int swap; };
-static Cfg g_cfg = {1, 1.0f, 0.0f, 0};
+// Keys: enabled=0/1 (rumble)  strength=0..200 (% rumble)  ldz=0..50  rdz=0..50 (% stick deadzones)
+//       swap=0/1 (rumble motors)  test=<number; a change fires a test buzz>
+struct Cfg { int enabled; float strength, ldz, rdz; int swap; };
+static Cfg g_cfg = {1, 1.0f, 0.0f, 0.0f, 0};
 static int g_test_req;
 static long g_test_seen = -1;
+static int g_stick_max;
 static void load_cfg() {
     FILE* f = fopen("/data/data/" PKG_MATCH "/files/rumblefix.conf", "r");
-    if (!f) return;
-    Cfg c = {1, 1.0f, 0.0f, 0};
+    if (!f) {
+        if (g_test_seen < 0) g_test_seen = 0;  // no file yet: the first Test press must fire
+        return;
+    }
+    Cfg c = {1, 1.0f, 0.0f, 0.0f, 0};
     long test = 0;
     char line[128];
     while (fgets(line, sizeof line, f)) {
@@ -108,34 +118,90 @@ static void load_cfg() {
         if (sscanf(line, " %31[a-z_] = %f", k, &v) != 2) continue;
         if (!strcmp(k, "enabled")) c.enabled = v > 0.5f;
         else if (!strcmp(k, "strength")) c.strength = v / 100.0f;
-        else if (!strcmp(k, "deadzone")) c.deadzone = v / 100.0f;
+        else if (!strcmp(k, "ldz")) c.ldz = v / 100.0f;
+        else if (!strcmp(k, "rdz")) c.rdz = v / 100.0f;
         else if (!strcmp(k, "swap")) c.swap = v > 0.5f;
         else if (!strcmp(k, "test")) test = (long)v;
     }
     fclose(f);
     if (c.strength < 0.0f) c.strength = 0.0f;
     if (c.strength > 2.0f) c.strength = 2.0f;
-    if (c.deadzone < 0.0f) c.deadzone = 0.0f;
-    if (c.deadzone > 0.9f) c.deadzone = 0.9f;
+    if (c.ldz < 0.0f) c.ldz = 0.0f;
+    if (c.ldz > 0.9f) c.ldz = 0.9f;
+    if (c.rdz < 0.0f) c.rdz = 0.0f;
+    if (c.rdz > 0.9f) c.rdz = 0.9f;
     if (g_test_seen < 0) g_test_seen = test;  // first read: remember it, do not buzz
     else if (test != g_test_seen) {
         g_test_seen = test;
         __atomic_store_n(&g_test_req, 1, __ATOMIC_RELAXED);
     }
-    if (c.enabled != g_cfg.enabled || c.strength != g_cfg.strength || c.deadzone != g_cfg.deadzone || c.swap != g_cfg.swap) {
-        LOGI("config: enabled %d strength %.0f%% deadzone %.0f%% swap %d", c.enabled, (double)(c.strength * 100.0f),
-             (double)(c.deadzone * 100.0f), c.swap);
+    if (c.enabled != g_cfg.enabled || c.strength != g_cfg.strength || c.ldz != g_cfg.ldz || c.rdz != g_cfg.rdz ||
+        c.swap != g_cfg.swap) {
+        LOGI("config: rumble %d strength %.0f%% swap %d | stick deadzone L %.0f%% R %.0f%%", c.enabled,
+             (double)(c.strength * 100.0f), c.swap, (double)(c.ldz * 100.0f), (double)(c.rdz * 100.0f));
         g_cfg = c;
     }
 }
 static uint32_t shape(uint32_t q) {
     if (!g_cfg.enabled) return 0;
-    float a = (float)q / 255.0f;
-    if (a < 0.004f || a <= g_cfg.deadzone) return 0;
-    float o = (a - g_cfg.deadzone) / (1.0f - g_cfg.deadzone);  // stretched so there is no jump at the deadzone edge
-    o *= g_cfg.strength;
+    float o = ((float)q / 255.0f) * g_cfg.strength;
     if (o > 1.0f) o = 1.0f;
     return (uint32_t)(o * 255.0f + 0.5f);
+}
+
+// ---- stick deadzones: wrap the three GetNpadState functions and edit the sticks after the port fills them in ----
+static void dz_stick(int32_t* x, int32_t* y, float dz) {
+    if (dz <= 0.0f) return;
+    float fx = (float)*x, fy = (float)*y;
+    float r = sqrtf(fx * fx + fy * fy) / 32767.0f;
+    if (r <= dz) {
+        *x = 0;
+        *y = 0;
+        return;
+    }
+    float sc = (r - dz) / (1.0f - dz) / r;  // radial deadzone, rescaled so the edge is not a jump
+    float nx = fx * sc, ny = fy * sc;
+    if (nx > 32767.0f) nx = 32767.0f;
+    if (nx < -32767.0f) nx = -32767.0f;
+    if (ny > 32767.0f) ny = 32767.0f;
+    if (ny < -32767.0f) ny = -32767.0f;
+    *x = (int32_t)nx;
+    *y = (int32_t)ny;
+}
+static void np_apply(void* out) {
+    if (!out) return;
+    char* b = (char*)out;
+    int32_t* lx = (int32_t*)(b + NP_LX);
+    int32_t* ly = (int32_t*)(b + NP_LY);
+    int32_t* rx = (int32_t*)(b + NP_RX);
+    int32_t* ry = (int32_t*)(b + NP_RY);
+    int mx = abs(*lx);
+    if (abs(*ly) > mx) mx = abs(*ly);
+    if (abs(*rx) > mx) mx = abs(*rx);
+    if (abs(*ry) > mx) mx = abs(*ry);
+    if (mx > g_stick_max) g_stick_max = mx;
+    dz_stick(lx, ly, g_cfg.ldz);
+    dz_stick(rx, ry, g_cfg.rdz);
+}
+static void np_fk(void* out, const uint32_t* id) {
+    auto f = (void (*)(void*, const uint32_t*))__atomic_load_n(&g_orig[S_NP_FK], __ATOMIC_ACQUIRE);
+    if (f) f(out, id);
+    np_apply(out);
+}
+static void np_hh(void* out, const uint32_t* id) {
+    auto f = (void (*)(void*, const uint32_t*))__atomic_load_n(&g_orig[S_NP_HH], __ATOMIC_ACQUIRE);
+    if (f) f(out, id);
+    np_apply(out);
+}
+static void np_jd(void* out, const uint32_t* id) {
+    auto f = (void (*)(void*, const uint32_t*))__atomic_load_n(&g_orig[S_NP_JD], __ATOMIC_ACQUIRE);
+    if (f) f(out, id);
+    np_apply(out);
+}
+static void init_np() {
+    g_mine[S_NP_FK] = (void*)&np_fk;
+    g_mine[S_NP_HH] = (void*)&np_hh;
+    g_mine[S_NP_JD] = (void*)&np_jd;
 }
 
 static JavaVM* g_vm;
@@ -148,6 +214,7 @@ static void* worker(void*) {
     uint32_t sent[2] = {0, 0};
     int64_t last_send[2] = {0, 0};
     int last_sum[S_COUNT] = {0};
+    int last_sm = 0;
     int64_t last_log = 0;
     int64_t t_start = now_ms(), t_test = 0, last_cfg = -10000;
     int test = 0;
@@ -173,6 +240,11 @@ static void* worker(void*) {
         }
         if (now - last_log > 5000) {
             last_log = now;
+            int sm = __atomic_load_n(&g_stick_max, __ATOMIC_RELAXED);
+            if (sm != last_sm) {
+                last_sm = sm;
+                LOGI("stick: largest raw value seen so far %d", sm);
+            }
             int c[S_COUNT];
             bool diff = false;
             for (int k = 0; k < S_COUNT; k++) {
@@ -370,6 +442,7 @@ static int scan_patch(int nv, uintptr_t lib_lo, uintptr_t lib_hi, int* patched) 
 
 static void* finder(void*) {
     init_mine();
+    init_np();
     g_mem = open("/proc/self/mem", O_RDWR | O_CLOEXEC);
     if (g_mem < 0) g_mem = open("/proc/self/mem", O_RDONLY | O_CLOEXEC);
     LibInfo L;
