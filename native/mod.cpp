@@ -46,9 +46,12 @@ static void w_init(const void* h) {
     if (f) f(h);
 }
 static void w_info(uint32_t* info, const void* h) {
-    if (first_calls(S_INFO)) LOGI("GetVibrationDeviceInfo handle %u", h ? *(const uint32_t*)h : 0xffffffffu);
+    uint32_t hv = h ? *(const uint32_t*)h : 0;
     auto f = (void (*)(uint32_t*, const void*))__atomic_load_n(&g_orig[S_INFO], __ATOMIC_ACQUIRE);
     if (f) f(info, h);
+    uint32_t was = info[1];
+    info[1] = 1 + (hv & 1);  // VibrationDevicePosition: 1 = left, 2 = right (the port reports 0 = none)
+    if (first_calls(S_INFO)) LOGI("GetVibrationDeviceInfo handle %u type %u position %u -> %u", hv, info[0], was, info[1]);
 }
 static void w_actual(float* v, const void* h) {
     if (first_calls(S_ACTUAL)) LOGI("GetActualVibrationValue handle %u", h ? *(const uint32_t*)h : 0xffffffffu);
@@ -97,9 +100,27 @@ static void* worker(void*) {
     int64_t last_send[2] = {0, 0};
     int last_sum[S_COUNT] = {0};
     int64_t last_log = 0;
+    int64_t t_start = now_ms(), t_test = 0;
+    int test = 0;
     for (;;) {
         usleep(8000);
         int64_t now = now_ms();
+        if (test == 0 && now - t_start > 15000) {
+            test = 1;
+            t_test = now;
+            LOGI("self-test: buzzing both motors for 700 ms");
+            env->CallStaticVoidMethod(g_cls, g_set, (jint)0, (jint)220);
+            env->CallStaticVoidMethod(g_cls, g_set, (jint)1, (jint)220);
+        } else if (test == 1 && now - t_test > 700) {
+            test = 2;
+            env->CallStaticVoidMethod(g_cls, g_set, (jint)0, (jint)0);
+            env->CallStaticVoidMethod(g_cls, g_set, (jint)1, (jint)0);
+            LOGI("self-test done");
+        }
+        if (env->ExceptionCheck()) {
+            env->ExceptionDescribe();
+            env->ExceptionClear();
+        }
         if (now - last_log > 5000) {
             last_log = now;
             int c[S_COUNT];
