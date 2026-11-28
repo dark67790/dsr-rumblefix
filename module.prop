@@ -1,6 +1,6 @@
 id=dsrrumble
 name=DSR controller rumble
-version=0.3
-versionCode=3
+version=0.4
+versionCode=4
 author=you
 description=Forwards Dark Souls Remastered (dsr-native) vibration to the connected gamepad

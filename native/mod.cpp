@@ -89,6 +89,43 @@ static void init_mine() {
 }
 
 // ---------------------------------------------------------------- worker: native -> Java
+#include <math.h>
+// Live tuning: /data/data/<pkg>/files/rumblefix.conf with lines gain= floor= gamma= swap= (re-read every second).
+struct Cfg { float gain, floor_, gamma; int swap; };
+static Cfg g_cfg = {1.0f, 0.30f, 0.70f, 0};
+static void load_cfg() {
+    FILE* f = fopen("/data/data/" PKG_MATCH "/files/rumblefix.conf", "r");
+    if (!f) return;
+    Cfg c = g_cfg;
+    char line[128];
+    while (fgets(line, sizeof line, f)) {
+        char k[32];
+        float v;
+        if (sscanf(line, " %31[a-z_] = %f", k, &v) != 2) continue;
+        if (!strcmp(k, "gain")) c.gain = v;
+        else if (!strcmp(k, "floor")) c.floor_ = v;
+        else if (!strcmp(k, "gamma")) c.gamma = v;
+        else if (!strcmp(k, "swap")) c.swap = v > 0.5f;
+    }
+    fclose(f);
+    if (c.gamma < 0.1f) c.gamma = 0.1f;
+    if (c.floor_ < 0.0f) c.floor_ = 0.0f;
+    if (c.floor_ > 1.0f) c.floor_ = 1.0f;
+    if (c.gain < 0.0f) c.gain = 0.0f;
+    if (c.gain != g_cfg.gain || c.floor_ != g_cfg.floor_ || c.gamma != g_cfg.gamma || c.swap != g_cfg.swap) {
+        LOGI("config: gain %.2f floor %.2f gamma %.2f swap %d", (double)c.gain, (double)c.floor_, (double)c.gamma, c.swap);
+        g_cfg = c;
+    }
+}
+static uint32_t shape(uint32_t q) {
+    float a = (float)q / 255.0f;
+    if (a < 0.02f) return 0;
+    float o = (g_cfg.floor_ + (1.0f - g_cfg.floor_) * powf(a, g_cfg.gamma)) * g_cfg.gain;
+    if (o > 1.0f) o = 1.0f;
+    if (o < 0.0f) o = 0.0f;
+    return (uint32_t)(o * 255.0f + 0.5f);
+}
+
 static JavaVM* g_vm;
 static jclass g_cls;
 static jmethodID g_set;
@@ -100,7 +137,7 @@ static void* worker(void*) {
     int64_t last_send[2] = {0, 0};
     int last_sum[S_COUNT] = {0};
     int64_t last_log = 0;
-    int64_t t_start = now_ms(), t_test = 0;
+    int64_t t_start = now_ms(), t_test = 0, last_cfg = -10000;
     int test = 0;
     for (;;) {
         usleep(8000);
@@ -135,8 +172,12 @@ static void* worker(void*) {
             }
         }
         int64_t lc = __atomic_load_n(&g_last_ms, __ATOMIC_RELAXED);
+        if (now - last_cfg > 1000) {
+            last_cfg = now;
+            load_cfg();
+        }
         for (int h = 0; h < 2; h++) {
-            uint32_t q = __atomic_load_n(&g_level[h], __ATOMIC_RELAXED);
+            uint32_t q = shape(__atomic_load_n(&g_level[g_cfg.swap ? 1 - h : h], __ATOMIC_RELAXED));
             if (lc == 0 || now - lc > 2500) q = 0;  // the game stopped sending: stop rumbling
             bool changed = q != sent[h];
             bool refresh = q > 0 && now - last_send[h] > 500;

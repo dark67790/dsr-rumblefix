@@ -22,7 +22,7 @@ PY
 CXX="$NDK/toolchains/llvm/prebuilt/linux-x86_64/bin/aarch64-linux-android26-clang++"
 "$CXX" -shared -fPIC -O2 -s -std=c++17 -fno-exceptions -fno-rtti -nostdlib++ \
   -Wl,-z,max-page-size=16384 -DPKG_MATCH="\"$PKG_MATCH\"" -Iout -Inative \
-  -o out/arm64-v8a.so native/mod.cpp -llog
+  -o out/arm64-v8a.so native/mod.cpp -llog -lm
 readelf -d out/arm64-v8a.so | grep NEEDED
 
 cp module.prop stage/ && cp out/arm64-v8a.so stage/zygisk/
