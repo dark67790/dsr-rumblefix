@@ -14,8 +14,17 @@
 
 #define LOGI(...) __android_log_print(ANDROID_LOG_INFO, "rumblefix", __VA_ARGS__)
 
-static const char kSym[] =
-    "_ZN2nn3hid18SendVibrationValueERKNS0_21VibrationDeviceHandleERKNS0_14VibrationValueE";
+enum { S_HANDLES, S_INIT, S_INFO, S_SEND, S_ACTUAL, S_COUNT };
+static const char* const kSym[S_COUNT] = {
+    "_ZN2nn3hid25GetVibrationDeviceHandlesEPNS0_21VibrationDeviceHandleEiRKjNS_4util10BitFlagSetILi32ENS0_12NpadStyleTagEEE",
+    "_ZN2nn3hid25InitializeVibrationDeviceERKNS0_21VibrationDeviceHandleE",
+    "_ZN2nn3hid22GetVibrationDeviceInfoEPNS0_19VibrationDeviceInfoERKNS0_21VibrationDeviceHandleE",
+    "_ZN2nn3hid18SendVibrationValueERKNS0_21VibrationDeviceHandleERKNS0_14VibrationValueE",
+    "_ZN2nn3hid23GetActualVibrationValueEPNS0_14VibrationValueERKNS0_21VibrationDeviceHandleE",
+};
+static void* g_orig[S_COUNT];
+static void* g_mine[S_COUNT];
+static int g_calls[S_COUNT];
 
 static int64_t now_ms() {
     timespec t;
@@ -23,14 +32,37 @@ static int64_t now_ms() {
     return (int64_t)t.tv_sec * 1000 + t.tv_nsec / 1000000;
 }
 
-// ---------------------------------------------------------------- the hook
+static bool first_calls(int s) { return __atomic_fetch_add(&g_calls[s], 1, __ATOMIC_RELAXED) < 3; }
+
+// ---------------------------------------------------------------- hooks (all forward to the originals except SendVibrationValue)
+static int w_handles(uint32_t* h, int count, const uint32_t* a, uint32_t b) {
+    if (first_calls(S_HANDLES)) LOGI("GetVibrationDeviceHandles count=%d styleMask=0x%x", count, b);
+    auto f = (int (*)(uint32_t*, int, const uint32_t*, uint32_t))__atomic_load_n(&g_orig[S_HANDLES], __ATOMIC_ACQUIRE);
+    return f ? f(h, count, a, b) : 0;
+}
+static void w_init(const void* h) {
+    if (first_calls(S_INIT)) LOGI("InitializeVibrationDevice handle %u", h ? *(const uint32_t*)h : 0xffffffffu);
+    auto f = (void (*)(const void*))__atomic_load_n(&g_orig[S_INIT], __ATOMIC_ACQUIRE);
+    if (f) f(h);
+}
+static void w_info(uint32_t* info, const void* h) {
+    if (first_calls(S_INFO)) LOGI("GetVibrationDeviceInfo handle %u", h ? *(const uint32_t*)h : 0xffffffffu);
+    auto f = (void (*)(uint32_t*, const void*))__atomic_load_n(&g_orig[S_INFO], __ATOMIC_ACQUIRE);
+    if (f) f(info, h);
+}
+static void w_actual(float* v, const void* h) {
+    if (first_calls(S_ACTUAL)) LOGI("GetActualVibrationValue handle %u", h ? *(const uint32_t*)h : 0xffffffffu);
+    auto f = (void (*)(float*, const void*))__atomic_load_n(&g_orig[S_ACTUAL], __ATOMIC_ACQUIRE);
+    if (f) f(v, h);
+}
+
 static uint32_t g_level[2];
 static int64_t g_last_ms;
-static int g_seen;
+static int g_pos_seen;
 
-// Replaces hid_SendVibrationValue(const VibrationDeviceHandle&, const VibrationValue&).
 // VibrationValue = {ampLow, freqLow, ampHigh, freqHigh}. Only stores; the worker thread does the JNI.
 static void my_send(const void* handle, const void* value) {
+    bool first = first_calls(S_SEND);
     if (!handle || !value) return;
     uint32_t h;
     float v[4];
@@ -41,8 +73,16 @@ static void my_send(const void* handle, const void* value) {
     if (a > 1.0f) a = 1.0f;
     __atomic_store_n(&g_level[h & 1], (uint32_t)(a * 255.0f + 0.5f), __ATOMIC_RELAXED);
     __atomic_store_n(&g_last_ms, now_ms(), __ATOMIC_RELAXED);
-    if (!__atomic_exchange_n(&g_seen, 1, __ATOMIC_RELAXED))
-        LOGI("first vibration value: handle %u low %.2f high %.2f", h, (double)v[0], (double)v[2]);
+    if (first || (a > 0.0f && !__atomic_exchange_n(&g_pos_seen, 1, __ATOMIC_RELAXED)))
+        LOGI("SendVibrationValue handle %u amp low %.2f high %.2f", h, (double)v[0], (double)v[2]);
+}
+
+static void init_mine() {
+    g_mine[S_HANDLES] = (void*)&w_handles;
+    g_mine[S_INIT] = (void*)&w_init;
+    g_mine[S_INFO] = (void*)&w_info;
+    g_mine[S_SEND] = (void*)&my_send;
+    g_mine[S_ACTUAL] = (void*)&w_actual;
 }
 
 // ---------------------------------------------------------------- worker: native -> Java
@@ -55,9 +95,24 @@ static void* worker(void*) {
     if (g_vm->AttachCurrentThread(&env, nullptr) != JNI_OK || !env) return nullptr;
     uint32_t sent[2] = {0, 0};
     int64_t last_send[2] = {0, 0};
+    int last_sum[S_COUNT] = {0};
+    int64_t last_log = 0;
     for (;;) {
         usleep(8000);
         int64_t now = now_ms();
+        if (now - last_log > 5000) {
+            last_log = now;
+            int c[S_COUNT];
+            bool diff = false;
+            for (int k = 0; k < S_COUNT; k++) {
+                c[k] = __atomic_load_n(&g_calls[k], __ATOMIC_RELAXED);
+                if (c[k] != last_sum[k]) diff = true;
+            }
+            if (diff) {
+                LOGI("calls so far: handles=%d init=%d info=%d send=%d actual=%d", c[0], c[1], c[2], c[3], c[4]);
+                for (int k = 0; k < S_COUNT; k++) last_sum[k] = c[k];
+            }
+        }
         int64_t lc = __atomic_load_n(&g_last_ms, __ATOMIC_RELAXED);
         for (int h = 0; h < 2; h++) {
             uint32_t q = __atomic_load_n(&g_level[h], __ATOMIC_RELAXED);
@@ -86,7 +141,10 @@ struct Vma {
 enum { kMaxVma = 16384, kChunk = 1 << 20 };
 static Vma g_v[kMaxVma];
 static char g_maps[1 << 20];
-static unsigned char g_buf[kChunk + 128] __attribute__((aligned(16)));
+static unsigned char g_buf[kChunk + 256] __attribute__((aligned(16)));
+static uintptr_t g_sp[S_COUNT * 4];
+static int g_sk[S_COUNT * 4];
+static int g_nsp;
 static int g_mem = -1;
 
 static ssize_t rd_mem(uintptr_t a, void* dst, size_t n) {
@@ -164,40 +222,45 @@ static int phdr_cb(struct dl_phdr_info* info, size_t, void* data) {
     return 1;
 }
 
-static int find_strings(const LibInfo& L, uintptr_t* out, int cap) {
-    const size_t pl = sizeof(kSym);
-    int found = 0;
+static void find_strings(const LibInfo& L) {
+    size_t sl[S_COUNT];
+    for (int k = 0; k < S_COUNT; k++) sl[k] = strlen(kSym[k]) + 1;
+    g_nsp = 0;
     for (int s = 0; s < L.nseg; s++) {
         for (uintptr_t a = L.seg_lo[s]; a < L.seg_hi[s]; a += kChunk) {
             size_t want = L.seg_hi[s] - a;
             if (want > (size_t)kChunk) want = kChunk;
-            ssize_t r = rd_mem(a, g_buf, want + pl - 1);
-            if (r < (ssize_t)pl) continue;
-            for (size_t i = 0; i + pl <= (size_t)r && i < want; i++) {
-                if (g_buf[i] == (unsigned char)kSym[0] && memcmp(g_buf + i, kSym, pl) == 0 && found < cap)
-                    out[found++] = a + i;
+            ssize_t r = rd_mem(a, g_buf, want + 160);
+            if (r <= 0) continue;
+            for (size_t i = 0; i < want && i < (size_t)r; i++) {
+                if (g_buf[i] != '_') continue;
+                for (int k = 0; k < S_COUNT; k++) {
+                    if (i + sl[k] <= (size_t)r && memcmp(g_buf + i, kSym[k], sl[k]) == 0 && g_nsp < S_COUNT * 4) {
+                        g_sp[g_nsp] = a + i;
+                        g_sk[g_nsp] = k;
+                        g_nsp++;
+                    }
+                }
             }
         }
     }
-    return found;
 }
 
 static bool heap_like(const Vma& v) {
     if (v.perms[0] != 'r' || v.perms[1] != 'w') return false;
     if (v.hi - v.lo > ((uintptr_t)512 << 20)) return false;
-    uintptr_t self[3] = {(uintptr_t)g_buf, (uintptr_t)g_maps, (uintptr_t)g_v};
-    for (int i = 0; i < 3; i++)
-        if (self[i] >= v.lo && self[i] < v.hi) return false;  // never scan our own buffers
+    uintptr_t self[5] = {(uintptr_t)g_buf, (uintptr_t)g_maps, (uintptr_t)g_v, (uintptr_t)g_sp, (uintptr_t)g_orig};
+    for (int i = 0; i < 5; i++)
+        if (self[i] >= v.lo && self[i] < v.hi) return false;  // never scan our own data
     if (!*v.name) return (v.hi - v.lo) <= ((uintptr_t)64 << 20);
     return !strcmp(v.name, "[heap]") || !strncmp(v.name, "[anon:scudo", 11) ||
            !strncmp(v.name, "[anon:libc_malloc", 17);
 }
 
-// Entry = {const char* mangled; void* ptr; bool is_data;} (24 bytes). Find every copy and point ptr at my_send.
-static int scan_patch(int nv, uintptr_t lib_lo, uintptr_t lib_hi, const uintptr_t* strs, int ns, int* patched) {
+// Entry = {const char* mangled; void* ptr; bool is_data;} (24 bytes). Find every copy, keep the original ptr, point ptr at my hook.
+static int scan_patch(int nv, uintptr_t lib_lo, uintptr_t lib_hi, int* patched) {
     int total = 0;
     *patched = 0;
-    const uint64_t mine = (uint64_t)(uintptr_t)&my_send;
     for (int i = 0; i < nv; i++) {
         const Vma& v = g_v[i];
         if (!heap_like(v)) continue;
@@ -208,13 +271,18 @@ static int scan_patch(int nv, uintptr_t lib_lo, uintptr_t lib_hi, const uintptr_
             if (r < 24) continue;
             for (size_t off = 0; off + 24 <= (size_t)r && off < want; off += 8) {
                 uint64_t m = *(const uint64_t*)(g_buf + off);
-                for (int k = 0; k < ns; k++) {
-                    if (m != strs[k]) continue;
+                if (m < lib_lo || m >= lib_hi) continue;
+                for (int j = 0; j < g_nsp; j++) {
+                    if (m != g_sp[j]) continue;
+                    int k = g_sk[j];
                     uint64_t p = *(const uint64_t*)(g_buf + off + 8);
                     if (g_buf[off + 16] != 0) continue;
+                    uint64_t mine = (uint64_t)(uintptr_t)g_mine[k];
                     if (!(p == mine || (p >= lib_lo && p < lib_hi))) continue;
                     total++;
                     if (p != mine) {
+                        if (!__atomic_load_n(&g_orig[k], __ATOMIC_ACQUIRE))
+                            __atomic_store_n(&g_orig[k], (void*)(uintptr_t)p, __ATOMIC_RELEASE);
                         *(volatile uint64_t*)(a + off + 8) = mine;
                         (*patched)++;
                     }
@@ -226,15 +294,16 @@ static int scan_patch(int nv, uintptr_t lib_lo, uintptr_t lib_hi, const uintptr_
 }
 
 static void* finder(void*) {
+    init_mine();
     g_mem = open("/proc/self/mem", O_RDWR | O_CLOEXEC);
     if (g_mem < 0) g_mem = open("/proc/self/mem", O_RDONLY | O_CLOEXEC);
     LibInfo L;
-    uintptr_t strs[8];
-    int ns = 0, tries = 0, stable = 0;
+    int tries = 0, stable = 0;
+    bool have = false;
     int64_t t0 = now_ms(), t_found = 0;
     for (;;) {
         int64_t now = now_ms();
-        if (!ns) {
+        if (!have) {
             memset(&L, 0, sizeof L);
             dl_iterate_phdr(phdr_cb, &L);  // returns only after libdsr's static constructors have run
             if (!L.found) {
@@ -243,25 +312,28 @@ static void* finder(void*) {
                 continue;
             }
             if (!t_found) t_found = now;
-            ns = find_strings(L, strs, 8);
-            if (!ns) {
+            find_strings(L);
+            if (!g_nsp) {
                 if (++tries > 20) {
-                    LOGI("libdsr.so found but the SendVibrationValue name string is not in it; giving up");
+                    LOGI("libdsr.so found but no vibration name strings in it; giving up");
                     return nullptr;
                 }
                 usleep(100000);
                 continue;
             }
+            have = true;
             LOGI("libdsr.so %lx-%lx, %d name string(s), +%lld ms after the module started",
-                 (unsigned long)L.lo, (unsigned long)L.hi, ns, (long long)(now - t0));
+                 (unsigned long)L.lo, (unsigned long)L.hi, g_nsp, (long long)(now - t0));
         }
         int nv = read_maps();
         int pn = 0;
-        int total = scan_patch(nv, L.lo, L.hi, strs, ns, &pn);
+        int total = scan_patch(nv, L.lo, L.hi, &pn);
         if (pn) LOGI("patched %d registry slot(s) (%d entry copies seen)", pn, total);
         if (total > 0 && pn == 0) {
             if (++stable >= 3) {
-                LOGI("registry hook in place");
+                int have_orig = 0;
+                for (int k = 0; k < S_COUNT; k++) have_orig += g_orig[k] != nullptr;
+                LOGI("registry hook in place (%d of %d originals kept)", have_orig, S_COUNT);
                 return nullptr;
             }
         } else {
