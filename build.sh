@@ -26,4 +26,5 @@ CXX="$NDK/toolchains/llvm/prebuilt/linux-x86_64/bin/aarch64-linux-android26-clan
 readelf -d out/arm64-v8a.so | grep NEEDED
 
 cp module.prop stage/ && cp out/arm64-v8a.so stage/zygisk/
+cp -r webroot stage/
 (cd stage && zip -r ../rumblefix.zip .)

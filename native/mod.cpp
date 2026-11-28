@@ -90,39 +90,51 @@ static void init_mine() {
 
 // ---------------------------------------------------------------- worker: native -> Java
 #include <math.h>
-// Live tuning: /data/data/<pkg>/files/rumblefix.conf with lines gain= floor= gamma= swap= (re-read every second).
-struct Cfg { float gain, floor_, gamma; int swap; };
-static Cfg g_cfg = {1.0f, 0.30f, 0.70f, 0};
+// Live tuning: /data/data/<pkg>/files/rumblefix.conf (written by the module's WebUI), re-read every second.
+// Keys: enabled=0/1  strength=0..200 (%)  deadzone=0..50 (%)  swap=0/1  test=<number, a change fires a test buzz>
+struct Cfg { int enabled; float strength, deadzone; int swap; };
+static Cfg g_cfg = {1, 1.0f, 0.0f, 0};
+static int g_test_req;
+static long g_test_seen = -1;
 static void load_cfg() {
     FILE* f = fopen("/data/data/" PKG_MATCH "/files/rumblefix.conf", "r");
     if (!f) return;
-    Cfg c = g_cfg;
+    Cfg c = {1, 1.0f, 0.0f, 0};
+    long test = 0;
     char line[128];
     while (fgets(line, sizeof line, f)) {
         char k[32];
         float v;
         if (sscanf(line, " %31[a-z_] = %f", k, &v) != 2) continue;
-        if (!strcmp(k, "gain")) c.gain = v;
-        else if (!strcmp(k, "floor")) c.floor_ = v;
-        else if (!strcmp(k, "gamma")) c.gamma = v;
+        if (!strcmp(k, "enabled")) c.enabled = v > 0.5f;
+        else if (!strcmp(k, "strength")) c.strength = v / 100.0f;
+        else if (!strcmp(k, "deadzone")) c.deadzone = v / 100.0f;
         else if (!strcmp(k, "swap")) c.swap = v > 0.5f;
+        else if (!strcmp(k, "test")) test = (long)v;
     }
     fclose(f);
-    if (c.gamma < 0.1f) c.gamma = 0.1f;
-    if (c.floor_ < 0.0f) c.floor_ = 0.0f;
-    if (c.floor_ > 1.0f) c.floor_ = 1.0f;
-    if (c.gain < 0.0f) c.gain = 0.0f;
-    if (c.gain != g_cfg.gain || c.floor_ != g_cfg.floor_ || c.gamma != g_cfg.gamma || c.swap != g_cfg.swap) {
-        LOGI("config: gain %.2f floor %.2f gamma %.2f swap %d", (double)c.gain, (double)c.floor_, (double)c.gamma, c.swap);
+    if (c.strength < 0.0f) c.strength = 0.0f;
+    if (c.strength > 2.0f) c.strength = 2.0f;
+    if (c.deadzone < 0.0f) c.deadzone = 0.0f;
+    if (c.deadzone > 0.9f) c.deadzone = 0.9f;
+    if (g_test_seen < 0) g_test_seen = test;  // first read: remember it, do not buzz
+    else if (test != g_test_seen) {
+        g_test_seen = test;
+        __atomic_store_n(&g_test_req, 1, __ATOMIC_RELAXED);
+    }
+    if (c.enabled != g_cfg.enabled || c.strength != g_cfg.strength || c.deadzone != g_cfg.deadzone || c.swap != g_cfg.swap) {
+        LOGI("config: enabled %d strength %.0f%% deadzone %.0f%% swap %d", c.enabled, (double)(c.strength * 100.0f),
+             (double)(c.deadzone * 100.0f), c.swap);
         g_cfg = c;
     }
 }
 static uint32_t shape(uint32_t q) {
+    if (!g_cfg.enabled) return 0;
     float a = (float)q / 255.0f;
-    if (a < 0.02f) return 0;
-    float o = (g_cfg.floor_ + (1.0f - g_cfg.floor_) * powf(a, g_cfg.gamma)) * g_cfg.gain;
+    if (a < 0.004f || a <= g_cfg.deadzone) return 0;
+    float o = (a - g_cfg.deadzone) / (1.0f - g_cfg.deadzone);  // stretched so there is no jump at the deadzone edge
+    o *= g_cfg.strength;
     if (o > 1.0f) o = 1.0f;
-    if (o < 0.0f) o = 0.0f;
     return (uint32_t)(o * 255.0f + 0.5f);
 }
 
@@ -142,17 +154,18 @@ static void* worker(void*) {
     for (;;) {
         usleep(8000);
         int64_t now = now_ms();
-        if (test == 0 && now - t_start > 15000) {
+        if (__atomic_exchange_n(&g_test_req, 0, __ATOMIC_RELAXED) && test != 1) {
             test = 1;
             t_test = now;
-            LOGI("self-test: buzzing both motors for 700 ms");
-            env->CallStaticVoidMethod(g_cls, g_set, (jint)0, (jint)220);
-            env->CallStaticVoidMethod(g_cls, g_set, (jint)1, (jint)220);
-        } else if (test == 1 && now - t_test > 700) {
-            test = 2;
+            LOGI("test buzz");
+            env->CallStaticVoidMethod(g_cls, g_set, (jint)0, (jint)200);
+            env->CallStaticVoidMethod(g_cls, g_set, (jint)1, (jint)200);
+        } else if (test == 1 && now - t_test > 600) {
+            test = 0;
             env->CallStaticVoidMethod(g_cls, g_set, (jint)0, (jint)0);
             env->CallStaticVoidMethod(g_cls, g_set, (jint)1, (jint)0);
-            LOGI("self-test done");
+            sent[0] = sent[1] = 0;
+            LOGI("test buzz done");
         }
         if (env->ExceptionCheck()) {
             env->ExceptionDescribe();

@@ -1,0 +1,43 @@
+<!doctype html><html><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
+<title>DSR Rumble</title>
+<style>
+:root{color-scheme:light dark;--bg:#fff;--fg:#1b1b1f;--mut:#6b6b76;--acc:#3b6cf6;--card:#f2f3f7}
+@media(prefers-color-scheme:dark){:root{--bg:#121214;--fg:#eee;--mut:#9a9aa6;--card:#1d1d22}}
+body{margin:0;padding:16px;background:var(--bg);color:var(--fg);font:16px system-ui,sans-serif}
+h2{margin:0 0 14px}
+.c{background:var(--card);border-radius:14px;padding:14px 16px;margin:0 0 12px}
+.r{display:flex;justify-content:space-between;align-items:baseline}.v{color:var(--acc);font-weight:600}
+input[type=range]{width:100%;accent-color:var(--acc)}small{color:var(--mut)}
+button{background:var(--acc);color:#fff;border:0;border-radius:10px;padding:12px 18px;font-size:16px;width:100%;margin-top:8px}
+button.s{background:var(--card);color:var(--fg)}
+</style></head><body>
+<h2>DSR Controller Rumble</h2>
+<div class="c"><div class="r"><label><input type="checkbox" id="enabled"> Rumble enabled</label></div><small>Off = the pad never vibrates.</small></div>
+<div class="c"><div class="r"><span>Strength</span><span class="v" id="strv"></span></div><input type="range" id="str" min="0" max="200" step="5"><small>100% passes the game's value through unchanged. Above 100% boosts weak rumble (capped at full).</small></div>
+<div class="c"><div class="r"><span>Deadzone</span><span class="v" id="dzv"></span></div><input type="range" id="dz" min="0" max="50" step="1"><small>Rumble below this level is ignored. Above it the range is stretched, so there is no jump.</small></div>
+<div class="c"><div class="r"><label><input type="checkbox" id="swap"> Swap left / right motors</label></div></div>
+<button id="save">Apply</button>
+<button id="test" class="s">Test rumble</button>
+<button id="def" class="s">Reset to defaults</button>
+<p><small id="st">Changes apply within about 1 s, no restart needed. The game must be running for them to take effect.</small></p>
+<script>
+const PK='com.dsrnative.app',F='/data/user/0/'+PK+'/files',C=F+'/rumblefix.conf';
+let n=0,testv=0;
+function sh(cmd){return new Promise(r=>{const cb='cb'+(n++);window[cb]=(c,o,e)=>{delete window[cb];r({c,o,e})};try{ksu.exec(cmd,'{}',cb)}catch(x){r({c:-1,o:'',e:String(x)})}})}
+const $=i=>document.getElementById(i);
+function show(){$('strv').textContent=$('str').value+'%';$('dzv').textContent=$('dz').value+'%'}
+['str','dz'].forEach(i=>$(i).addEventListener('input',show));
+function conf(t){return `enabled=${$('enabled').checked?1:0}\\nstrength=${$('str').value}\\ndeadzone=${$('dz').value}\\nswap=${$('swap').checked?1:0}\\ntest=${t}\\n`}
+async function save(t){
+ const cmd=`D=/data/data/${PK}; O=$(stat -c %u:%g $D) && { [ -d ${F} ] || { mkdir -p ${F} && chown $O ${F} && chmod 771 ${F}; }; } && printf '${conf(t)}' > ${C} && chown $O ${C} && chmod 660 ${C}; restorecon ${C}`;
+ return await sh(cmd)}
+async function load(){
+ const r=await sh('cat '+C+' 2>/dev/null');
+ const d={enabled:1,strength:100,deadzone:0,swap:0,test:0};
+ r.o.split('\n').forEach(l=>{const m=l.split('=');if(m.length==2)d[m[0]]=+m[1]});
+ $('enabled').checked=!!d.enabled;$('swap').checked=!!d.swap;$('str').value=d.strength;$('dz').value=d.deadzone;testv=d.test;show()}
+$('save').onclick=async()=>{const r=await save(testv);$('st').textContent=r.c==0?'Saved.':'Error: '+(r.e||r.o)};
+$('test').onclick=async()=>{testv=Date.now()%1000000;const r=await save(testv);$('st').textContent=r.c==0?'Test sent: the pad should buzz for about half a second.':'Error: '+(r.e||r.o)};
+$('def').onclick=()=>{$('enabled').checked=true;$('swap').checked=false;$('str').value=100;$('dz').value=0;show();$('st').textContent='Defaults loaded. Press Apply to save.'};
+load();
+</script></body></html>
